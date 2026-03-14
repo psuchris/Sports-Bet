@@ -136,8 +136,32 @@ MANUAL_FIXES = {
 }
 
 
+SPORT_DEFAULTS = {
+    "basketball_nba": {
+        "home_court_adv": 2.2,
+        "logistic_scale": 6.0,
+        "spread_edge_threshold": 2.5,
+        "moneyline_edge_threshold": 0.05,
+    },
+    "basketball_ncaab": {
+        "home_court_adv": 3.25,
+        "logistic_scale": 7.5,
+        "spread_edge_threshold": 3.0,
+        "moneyline_edge_threshold": 0.04,
+    },
+}
+
+
+def get_sport_defaults(sport: str) -> dict:
+    return SPORT_DEFAULTS.get(sport, SPORT_DEFAULTS["basketball_ncaab"]).copy()
+
+
 def _sports_reference_url(season_year: int) -> str:
     return f"https://www.sports-reference.com/cbb/seasons/men/{season_year}-ratings.html"
+
+
+def _basketball_reference_nba_url(season_year: int) -> str:
+    return f"https://www.basketball-reference.com/leagues/NBA_{season_year}.html"
 
 
 def get_ncaa_ratings(season_year: int) -> pd.DataFrame:
@@ -173,6 +197,65 @@ def get_ncaa_ratings(season_year: int) -> pd.DataFrame:
 
     out.to_csv(fp, index=False)
     return out
+
+
+def get_nba_ratings(season_year: int) -> pd.DataFrame:
+    """Fetch NBA SRS ratings from Basketball-Reference."""
+    fp = _cache_path(f"nba_{season_year}_ratings.csv")
+
+    if _is_cache_fresh(fp, RATINGS_CACHE_TTL_SEC):
+        return pd.read_csv(fp)
+
+    url = _basketball_reference_nba_url(season_year)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; SportsBet/1.0)"}
+    resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+    resp.raise_for_status()
+
+    # The miscellaneous stats table contains SRS, MOV, SOS, etc.
+    # Try the advanced stats / misc table first, fall back to other tables.
+    dfs = pd.read_html(resp.text)
+    if not dfs:
+        raise RuntimeError("No tables found on Basketball-Reference.")
+
+    target_df = None
+    for candidate in dfs:
+        if isinstance(candidate.columns, pd.MultiIndex):
+            candidate.columns = candidate.columns.get_level_values(-1)
+        cols = [str(c) for c in candidate.columns]
+        if "SRS" in cols and "Team" in cols:
+            target_df = candidate
+            break
+
+    if target_df is None:
+        raise RuntimeError("Could not find NBA SRS ratings table on Basketball-Reference.")
+
+    df = target_df.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(-1)
+
+    # Remove league-average / divider rows
+    df = df[df["Team"].astype(str).str.strip() != ""].copy()
+    df = df[~df["Team"].astype(str).str.contains("League Average", case=False, na=False)]
+
+    df["SRS"] = pd.to_numeric(df["SRS"], errors="coerce")
+
+    out = df[["Team", "SRS"]].dropna().copy()
+    out.columns = ["Team", "Rating"]
+    # Basketball-Reference marks playoff teams with *, remove it
+    out["Team"] = out["Team"].astype(str).str.replace(r"\*", "", regex=True).str.strip()
+
+    if out.empty:
+        raise RuntimeError("NBA ratings table parsed but no data rows were available.")
+
+    out.to_csv(fp, index=False)
+    return out
+
+
+def get_ratings(sport: str, season_year: int) -> pd.DataFrame:
+    """Dispatch to the correct ratings source based on sport."""
+    if sport == "basketball_nba":
+        return get_nba_ratings(season_year)
+    return get_ncaa_ratings(season_year)
 
 
 class TeamLookup:
@@ -425,6 +508,26 @@ def no_vig_probs_from_moneylines(home_price: float, away_price: float) -> tuple[
     return hp / s, ap / s
 
 
+def kelly_fraction(edge: float, odds: float) -> float:
+    """Simplified Kelly criterion: fraction of bankroll to wager.
+
+    *edge*: decimal edge (e.g. 0.05 = 5% edge).
+    *odds*: decimal odds (e.g. 1.91 for -110).
+    Returns a fraction in [0, 1]; negative edges return 0.
+    """
+    if odds <= 1.0 or edge <= 0:
+        return 0.0
+    b = odds - 1.0
+    f = edge / b
+    return max(0.0, min(1.0, f))
+
+
+def american_to_decimal(price: float) -> float:
+    if price >= 100:
+        return price / 100.0 + 1.0
+    return 100.0 / abs(price) + 1.0
+
+
 def confidence_from_edge(edge_value: float, books: int, scale: float) -> int:
     raw = abs(edge_value) * scale + books * 2
     return max(1, min(100, int(round(raw))))
@@ -433,8 +536,8 @@ def confidence_from_edge(edge_value: float, books: int, scale: float) -> int:
 def compute_edges(
     api_key: str,
     season_year: int,
-    home_court_adv: float = 3.25,
-    edge_threshold: float = 3.0,
+    home_court_adv: float | None = None,
+    edge_threshold: float | None = None,
     fuzzy_min_score: int = 93,
     min_books: int = 3,
     consensus_method: str = "median",
@@ -443,7 +546,13 @@ def compute_edges(
     regions: str = "us",
     odds_format: str = "american",
 ) -> pd.DataFrame:
-    ratings = get_ncaa_ratings(season_year)
+    defaults = get_sport_defaults(sport)
+    if home_court_adv is None:
+        home_court_adv = defaults["home_court_adv"]
+    if edge_threshold is None:
+        edge_threshold = defaults["spread_edge_threshold"]
+
+    ratings = get_ratings(sport, season_year)
     lookup = TeamLookup(ratings, fuzzy_min_score=fuzzy_min_score)
     games = fetch_spreads(api_key, sport=sport, regions=regions, odds_format=odds_format)
 
@@ -497,9 +606,9 @@ def compute_edges(
 def compute_top_bets(
     api_key: str,
     season_year: int,
-    home_court_adv: float = 3.25,
-    spread_edge_threshold: float = 3.0,
-    moneyline_edge_threshold: float = 0.04,
+    home_court_adv: float | None = None,
+    spread_edge_threshold: float | None = None,
+    moneyline_edge_threshold: float | None = None,
     total_edge_threshold: float = 4.0,
     fuzzy_min_score: int = 93,
     min_books: int = 3,
@@ -511,7 +620,16 @@ def compute_top_bets(
     top_n: int = 10,
     enable_totals: bool = False,
 ) -> pd.DataFrame:
-    ratings = get_ncaa_ratings(season_year)
+    defaults = get_sport_defaults(sport)
+    if home_court_adv is None:
+        home_court_adv = defaults["home_court_adv"]
+    if spread_edge_threshold is None:
+        spread_edge_threshold = defaults["spread_edge_threshold"]
+    if moneyline_edge_threshold is None:
+        moneyline_edge_threshold = defaults["moneyline_edge_threshold"]
+    logistic_scale = defaults["logistic_scale"]
+
+    ratings = get_ratings(sport, season_year)
     lookup = TeamLookup(ratings, fuzzy_min_score=fuzzy_min_score)
     games = fetch_odds(
         api_key=api_key,
@@ -536,6 +654,7 @@ def compute_top_bets(
 
         game_label = f"{away} @ {home}"
 
+        # --- Spread bets ---
         spread = consensus_home_spread(
             g,
             home,
@@ -549,19 +668,27 @@ def compute_top_bets(
                 pick_team = home if model_home < spread.point else away
                 line = spread.point if pick_team == home else -spread.point
                 confidence = confidence_from_edge(diff, spread.books, scale=12)
+
+                # Kelly-based sizing hint (fractional Kelly for safety)
+                edge_dec = abs(diff) / abs(spread.point) if spread.point != 0 else 0
+                price = spread.price if spread.price else -110.0
+                dec_odds = american_to_decimal(price)
+                kelly = kelly_fraction(edge_dec, dec_odds)
+
                 rows.append(
                     TopBet(
                         Game=game_label,
                         Market="spread",
                         Bet=f"{pick_team} {line:+.1f}",
                         Line=round(line, 1),
-                        Price=spread.price,
+                        Price=price,
                         Confidence=confidence,
                         Edge=round(diff, 2),
                         Books=spread.books,
                     )
                 )
 
+        # --- Moneyline bets ---
         moneyline = consensus_moneyline(g, home_team=home, away_team=away)
         if (
             moneyline.home_price is not None
@@ -569,7 +696,7 @@ def compute_top_bets(
             and moneyline.books >= min_books
         ):
             rating_diff = (hr - ar) + home_court_adv
-            home_win_prob = win_prob_from_rating(rating_diff)
+            home_win_prob = win_prob_from_rating(rating_diff, scale=logistic_scale)
             away_win_prob = 1.0 - home_win_prob
 
             home_implied_nv, away_implied_nv = no_vig_probs_from_moneylines(
@@ -581,41 +708,44 @@ def compute_top_bets(
 
             if home_edge >= moneyline_edge_threshold or away_edge >= moneyline_edge_threshold:
                 if home_edge >= away_edge:
-                    confidence = confidence_from_edge(home_edge * 100.0, moneyline.books, scale=1.4)
-                    rows.append(
-                        TopBet(
-                            Game=game_label,
-                            Market="moneyline",
-                            Bet=f"{home} ML",
-                            Line=None,
-                            Price=moneyline.home_price,
-                            Confidence=confidence,
-                            Edge=round(home_edge, 4),
-                            Books=moneyline.books,
+                    dec_odds = american_to_decimal(moneyline.home_price)
+                    kelly = kelly_fraction(home_edge, dec_odds)
+                    # Only surface bets where Kelly agrees there's value
+                    if kelly > 0:
+                        confidence = confidence_from_edge(home_edge * 100.0, moneyline.books, scale=1.4)
+                        rows.append(
+                            TopBet(
+                                Game=game_label,
+                                Market="moneyline",
+                                Bet=f"{home} ML",
+                                Line=None,
+                                Price=moneyline.home_price,
+                                Confidence=confidence,
+                                Edge=round(home_edge, 4),
+                                Books=moneyline.books,
+                            )
                         )
-                    )
                 else:
-                    confidence = confidence_from_edge(away_edge * 100.0, moneyline.books, scale=1.4)
-                    rows.append(
-                        TopBet(
-                            Game=game_label,
-                            Market="moneyline",
-                            Bet=f"{away} ML",
-                            Line=None,
-                            Price=moneyline.away_price,
-                            Confidence=confidence,
-                            Edge=round(away_edge, 4),
-                            Books=moneyline.books,
+                    dec_odds = american_to_decimal(moneyline.away_price)
+                    kelly = kelly_fraction(away_edge, dec_odds)
+                    if kelly > 0:
+                        confidence = confidence_from_edge(away_edge * 100.0, moneyline.books, scale=1.4)
+                        rows.append(
+                            TopBet(
+                                Game=game_label,
+                                Market="moneyline",
+                                Bet=f"{away} ML",
+                                Line=None,
+                                Price=moneyline.away_price,
+                                Confidence=confidence,
+                                Edge=round(away_edge, 4),
+                                Books=moneyline.books,
+                            )
                         )
-                    )
 
         if enable_totals:
-            # Totals are disabled by default because SRS is not a points projection model.
-            # Enable only if you replace this section with a real totals model.
             total = consensus_total(g, method=consensus_method, trim_percent=trim_percent)
             if total.total is not None and total.books >= min_books:
-                # Placeholder model intentionally omitted.
-                # Leaving totals generation here would create misleading edges.
                 pass
 
     df = pd.DataFrame([asdict(row) for row in rows])
@@ -631,7 +761,8 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--api-key", default=os.getenv("ODDS_API_KEY"))
     parser.add_argument("--season", type=int, default=2026)
-    parser.add_argument("--sport", default="basketball_ncaab")
+    parser.add_argument("--sport", default="basketball_ncaab",
+                        choices=["basketball_ncaab", "basketball_nba"])
     parser.add_argument("--regions", default="us")
     parser.add_argument("--odds-format", default="american")
     parser.add_argument("--home-court-adv", type=float, default=3.25)
